@@ -9,6 +9,9 @@
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 extern "C" void nectarlink_note_qt_fatal(const char *msg, std::size_t len);
 #ifdef __linux__
@@ -685,6 +688,19 @@ void set_qt_environment()
         return;
     done = true;
 #ifdef __linux__
+    // Prevent transparent huge pages from pinning mostly-empty heap pages.
+#ifdef PR_SET_THP_DISABLE
+    (void)prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
+#endif
+#ifdef __GLIBC__
+    // Bound glibc arenas and return freed memory more readily in the tray.
+    if (!qEnvironmentVariableIsSet("MALLOC_ARENA_MAX"))
+        (void)mallopt(M_ARENA_MAX, 2);
+    if (!qEnvironmentVariableIsSet("MALLOC_TRIM_THRESHOLD_"))
+        (void)mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+    if (!qEnvironmentVariableIsSet("MALLOC_MMAP_THRESHOLD_"))
+        (void)mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+#endif
     // Let Linux desktops such as COSMIC provide the file picker through the portal.
     if (!qEnvironmentVariableIsSet("QT_QPA_PLATFORMTHEME"))
         qputenv("QT_QPA_PLATFORMTHEME", "xdgdesktopportal");
@@ -918,6 +934,16 @@ bool font_family_installed(rust::Str family)
 void trim_memory_caches()
 {
     clear_idle_video_frames();
+    for (QWindow *window : QGuiApplication::topLevelWindows()) {
+        if (window->objectName() != QLatin1String("nectarIsland") || window->isVisible())
+            continue;
+        if (auto *quick = qobject_cast<QQuickWindow *>(window);
+            quick && quick->isSceneGraphInitialized()) {
+            quick->releaseResources();
+        }
+        if (window->handle())
+            window->destroy();
+    }
     QPixmapCache::clear();
     if (QQmlEngine *engine = qmlEngineRef().data()) {
         engine->collectGarbage();
