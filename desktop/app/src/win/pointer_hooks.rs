@@ -86,7 +86,7 @@ use windows::Win32::{
             SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx,
             WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWPOS, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
             WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-            WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+            WM_MOUSEWHEEL, WM_NULL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP,
             WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
             WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
         },
@@ -314,18 +314,43 @@ pub(crate) fn is_watching() -> bool {
     HOOK_THREAD.load(Ordering::Acquire) != 0
 }
 
+/// Whether the pointer is currently captured onto a remote device.
+pub(crate) fn is_on_remote() -> bool {
+    ON_PHONE.load(Ordering::Acquire)
+}
+
+/// Wakes the low-level mouse hook thread so its loop and stack pages stay hot
+/// after a working-set trim.
+pub(crate) fn warm_hook_thread() {
+    let tid = HOOK_THREAD.load(Ordering::Acquire);
+    if tid != 0 {
+        // SAFETY: posting a no-op WM_NULL wakes the thread's message loop.
+        let _ = unsafe { PostThreadMessageW(tid, WM_NULL, WPARAM(0), LPARAM(0)) };
+    }
+}
+
 /// Detects when Windows has silently dropped `WH_MOUSE_LL` without notifying
 /// the hook thread: if the cursor moved since the previous check yet zero hook
-/// callbacks arrived across two consecutive ticks, the hook is dead.
+/// callbacks arrived across consecutive ticks, reinstall with backoff so
+/// hovering an elevated window while non-elevated does not churn every 4 s.
 struct HookWatchdog {
     last_pos: Option<(i32, i32)>,
     last_events: u32,
     missed_ticks: u8,
+    reinstalls_since_event: u8,
 }
 
 impl HookWatchdog {
     fn new(pos: Option<(i32, i32)>, events: u32) -> Self {
-        Self { last_pos: pos, last_events: events, missed_ticks: 0 }
+        Self { last_pos: pos, last_events: events, missed_ticks: 0, reinstalls_since_event: 0 }
+    }
+
+    fn threshold(&self) -> u8 {
+        match self.reinstalls_since_event {
+            0 => 2,  // 4 s
+            1 => 8,  // 16 s
+            _ => 30, // 60 s
+        }
     }
 
     fn check(&mut self, pos: Option<(i32, i32)>, events: u32, on_phone: bool) -> bool {
@@ -333,6 +358,7 @@ impl HookWatchdog {
             self.last_events = events;
             self.last_pos = pos;
             self.missed_ticks = 0;
+            self.reinstalls_since_event = 0;
             return false;
         }
         let Some(now) = pos else { return false };
@@ -342,8 +368,9 @@ impl HookWatchdog {
             return false;
         }
         self.missed_ticks = self.missed_ticks.saturating_add(1);
-        if self.missed_ticks >= 2 {
+        if self.missed_ticks >= self.threshold() {
             self.missed_ticks = 0;
+            self.reinstalls_since_event = self.reinstalls_since_event.saturating_add(1);
             return true;
         }
         false
@@ -1378,10 +1405,19 @@ mod tests {
         // Normal movement with matching hook events resets missed ticks.
         assert!(!wd.check(Some((150, 100)), 11, false));
         assert!(!wd.check(Some((200, 100)), 12, false));
-        // Cursor moves while hook counter stays frozen: triggers on the 2nd missed tick.
+        // Cursor moves while hook counter stays frozen: triggers on the 2nd missed tick (4 s).
         assert!(!wd.check(Some((260, 100)), 12, false));
         assert!(wd.check(Some((320, 100)), 12, false));
+        // Next reinstall backs off to 8 missed ticks (16 s).
+        for i in 1..8 {
+            assert!(!wd.check(Some((320 + i, 100)), 12, false));
+        }
+        assert!(wd.check(Some((330, 100)), 12, false));
+        // Receiving a hook event resets backoff back to 2 ticks.
+        assert!(!wd.check(Some((340, 100)), 13, false));
+        assert!(!wd.check(Some((350, 100)), 13, false));
+        assert!(wd.check(Some((360, 100)), 13, false));
         // While on phone, watchdog does not trigger.
-        assert!(!wd.check(Some((400, 100)), 12, true));
+        assert!(!wd.check(Some((400, 100)), 13, true));
     }
 }

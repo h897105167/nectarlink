@@ -109,9 +109,9 @@ void set_hide_from_screen_capture(bool hide);
 // Applies the current screen-capture exclusion policy to a single top-level window.
 void apply_capture_exclusion(QWindow *window);
 
-// Clears Qt pixmap/QML caches and, when `flush_working_set` is true on Windows,
-// compacts the process heap and trims unused pages from the working set.
-void trim_memory_caches(bool flush_working_set);
+// Clears Qt pixmap/QML caches and, on Windows, optionally compacts the default
+// process heap and trims unused pages from the working set.
+void trim_memory_caches(bool compact_heap, bool trim_working_set);
 
 // Records the active QML engine so trim_memory_caches can run GC and clear
 // component caches when windows are unloaded.
