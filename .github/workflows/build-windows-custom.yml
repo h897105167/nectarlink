@@ -31,11 +31,11 @@ jobs:
         run: bash .github/scripts/set-version.sh "${{ inputs.version || '0.1.9-nightly.1' }}"
       - name: Install pinned Rust toolchain
         run: rustup show active-toolchain || rustup toolchain install
-      - name: Run pointer_flow unit tests
-        run: cargo test -p nectarlink-desktop-logic pointer_flow
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: custom-windows-x64
+      - name: Run pointer_flow unit tests
+        run: cargo test -p nectarlink-desktop-logic pointer_flow
       - name: Install Qt
         uses: ./.github/actions/install-qt
         with:
