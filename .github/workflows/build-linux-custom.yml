@@ -78,7 +78,7 @@ jobs:
           echo "=== DYNAMIC SYMBOL COUNT ==="
           nm -D target/release/nectarlink-desktop | wc -l
           echo "=== MEMORY TUNING SYMBOLS ==="
-          nm -D target/release/nectarlink-desktop | grep -E 'mallopt|prctl|malloc_trim'
+          nm -D target/release/nectarlink-desktop | grep -E 'mallopt|prctl|malloc_trim|madvise'
           echo "=== QML/UNIQUE SYMBOL CHECK ==="
           nm -D target/release/nectarlink-desktop | awk '$2 == "u" { c++ } END { print "GNU_UNIQUE count:", c+0 }'
           python3 scripts/check-no-dev-qml.py target/release/nectarlink-desktop

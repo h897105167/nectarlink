@@ -10,7 +10,16 @@
 #include <malloc.h>
 #endif
 #ifdef __linux__
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <sys/mman.h>
 #include <sys/prctl.h>
+#include <vector>
+#ifndef MADV_PAGEOUT
+#define MADV_PAGEOUT 21
+#endif
 #endif
 
 extern "C" void nectarlink_note_qt_fatal(const char *msg, std::size_t len);
@@ -618,6 +627,142 @@ void startFrameLoggerIfAsked()
     if (envSwitchOn("NECTARLINK_FRAME_LOG"))
         qAddPreRoutine(startFrameLogger);
 }
+
+#ifdef __linux__
+bool startsWith(const std::string &s, const char *prefix)
+{
+    const std::size_t n = std::strlen(prefix);
+    return s.size() >= n && s.compare(0, n, prefix) == 0;
+}
+
+bool endsWith(const std::string &s, const char *suffix)
+{
+    const std::size_t n = std::strlen(suffix);
+    return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
+bool hasVmFlag(const std::string &flags, const char *flag)
+{
+    const std::size_t len = std::strlen(flag);
+    std::size_t pos = 0;
+    while (pos < flags.size()) {
+        while (pos < flags.size() && (flags[pos] == ' ' || flags[pos] == '\t'))
+            ++pos;
+        const std::size_t start = pos;
+        while (pos < flags.size() && flags[pos] != ' ' && flags[pos] != '\t' && flags[pos] != '\n')
+            ++pos;
+        if (pos - start == len && flags.compare(start, len, flag) == 0)
+            return true;
+    }
+    return false;
+}
+
+// Release clean read-only file-backed pages (instant fault-in from page cache)
+// and hint cold private heap/anonymous/JSGCHeap pages out to swap/zram once
+// every window is closed. Parse /proc/self/smaps fully and close it before
+// issuing any madvise call.
+void trim_linux_working_set()
+{
+    struct VmaRange {
+        std::uintptr_t start;
+        std::size_t len;
+        int advice;
+    };
+    struct CurrentVma {
+        bool valid = false;
+        unsigned long long start = 0;
+        unsigned long long end = 0;
+        unsigned long long inode = 0;
+        std::string perms;
+        std::string path;
+        unsigned long long rssKb = 0;
+        unsigned long long anonKb = 0;
+        unsigned long long privDirtyKb = 0;
+        unsigned long long sharedDirtyKb = 0;
+        std::string vmFlags;
+    };
+
+    std::FILE *fp = std::fopen("/proc/self/smaps", "r");
+    if (!fp)
+        return;
+
+    std::vector<VmaRange> ranges;
+    ranges.reserve(256);
+    CurrentVma cur;
+
+    auto flush = [&]() {
+        if (!cur.valid || cur.rssKb == 0 || cur.end <= cur.start) {
+            cur = {};
+            return;
+        }
+        if (hasVmFlag(cur.vmFlags, "io") || hasVmFlag(cur.vmFlags, "pf")
+            || hasVmFlag(cur.vmFlags, "lo") || hasVmFlag(cur.vmFlags, "dd")
+            || hasVmFlag(cur.vmFlags, "ht")) {
+            cur = {};
+            return;
+        }
+        const auto start = static_cast<std::uintptr_t>(cur.start);
+        const auto len = static_cast<std::size_t>(cur.end - cur.start);
+        if ((cur.perms == "r-xp" || cur.perms == "r--p")
+            && cur.inode != 0
+            && startsWith(cur.path, "/")
+            && !startsWith(cur.path, "/memfd:")
+            && !startsWith(cur.path, "/dev/")
+            && !endsWith(cur.path, "(deleted)")
+            && cur.anonKb == 0 && cur.privDirtyKb == 0 && cur.sharedDirtyKb == 0) {
+            ranges.push_back({ start, len, MADV_DONTNEED });
+        } else if (cur.perms == "rw-p"
+                   && cur.sharedDirtyKb == 0
+                   && (cur.path.empty() || cur.path == "[heap]"
+                       || startsWith(cur.path, "/memfd:JSGCHeap:"))) {
+            ranges.push_back({ start, len, MADV_PAGEOUT });
+        }
+        cur = {};
+    };
+
+    char line[4096];
+    while (std::fgets(line, sizeof(line), fp)) {
+        unsigned long long start = 0;
+        unsigned long long end = 0;
+        unsigned long long inode = 0;
+        char perms[5] = {};
+        int offset = 0;
+        if (std::sscanf(line, "%llx-%llx %4s %*x %*s %llu%n", &start, &end, perms, &inode, &offset) == 4) {
+            flush();
+            cur.valid = true;
+            cur.start = start;
+            cur.end = end;
+            cur.inode = inode;
+            cur.perms = perms;
+            const char *p = line + offset;
+            while (*p == ' ' || *p == '\t')
+                ++p;
+            cur.path = p;
+            while (!cur.path.empty() && (cur.path.back() == '\n' || cur.path.back() == '\r' || cur.path.back() == ' '))
+                cur.path.pop_back();
+            continue;
+        }
+        if (!cur.valid)
+            continue;
+        unsigned long long kb = 0;
+        if (std::sscanf(line, "Rss: %llu kB", &kb) == 1)
+            cur.rssKb = kb;
+        else if (std::sscanf(line, "Anonymous: %llu kB", &kb) == 1)
+            cur.anonKb = kb;
+        else if (std::sscanf(line, "Private_Dirty: %llu kB", &kb) == 1)
+            cur.privDirtyKb = kb;
+        else if (std::sscanf(line, "Shared_Dirty: %llu kB", &kb) == 1)
+            cur.sharedDirtyKb = kb;
+        else if (std::strncmp(line, "VmFlags:", 8) == 0)
+            cur.vmFlags = line + 8;
+    }
+    flush();
+    std::fclose(fp);
+
+    for (const VmaRange &r : ranges)
+        (void)madvise(reinterpret_cast<void *>(r.start), r.len, r.advice);
+}
+#endif
 } // namespace
 
 void mark_page_switch(rust::Str phase, rust::Str pages)
@@ -939,6 +1084,8 @@ void trim_memory_caches()
             continue;
         if (auto *quick = qobject_cast<QQuickWindow *>(window);
             quick && quick->isSceneGraphInitialized()) {
+            quick->setPersistentSceneGraph(false);
+            quick->setPersistentGraphics(false);
             quick->releaseResources();
         }
         if (window->handle())
@@ -955,6 +1102,9 @@ void trim_memory_caches()
     // glibc keeps what was freed in its heap, so tearing the window down
     // alone gives nothing back: return the free pages to the system.
     malloc_trim(0);
+#endif
+#ifdef __linux__
+    trim_linux_working_set();
 #endif
 #ifdef _WIN32
     _heapmin();
