@@ -646,10 +646,14 @@ bool hasVmFlag(const std::string &flags, const char *flag)
     const std::size_t len = std::strlen(flag);
     std::size_t pos = 0;
     while (pos < flags.size()) {
-        while (pos < flags.size() && (flags[pos] == ' ' || flags[pos] == '\t'))
+        while (pos < flags.size()
+               && (flags[pos] == ' ' || flags[pos] == '\t' || flags[pos] == '\r' || flags[pos] == '\n'))
             ++pos;
+        if (pos >= flags.size())
+            break;
         const std::size_t start = pos;
-        while (pos < flags.size() && flags[pos] != ' ' && flags[pos] != '\t' && flags[pos] != '\n')
+        while (pos < flags.size()
+               && flags[pos] != ' ' && flags[pos] != '\t' && flags[pos] != '\r' && flags[pos] != '\n')
             ++pos;
         if (pos - start == len && flags.compare(start, len, flag) == 0)
             return true;
