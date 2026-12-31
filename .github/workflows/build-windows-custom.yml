@@ -34,8 +34,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: custom-windows-x64
-      - name: Run pointer_flow unit tests
-        run: cargo test -p nectarlink-desktop-logic pointer_flow
+      - name: Run pointer_flow and warm_link unit tests
+        run: |
+          cargo test -p nectarlink-desktop-logic pointer_flow
+          cargo test -p nectarlink-core warm_link
       - name: Install Qt
         uses: ./.github/actions/install-qt
         with:
