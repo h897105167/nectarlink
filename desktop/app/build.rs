@@ -899,7 +899,7 @@ fn main() {
             }
         }
     }
-    builder
+    builder = builder
         .cpp_files([
             "cpp/app_helpers.cpp",
             "cpp/app_helpers_internal.h",
@@ -975,13 +975,17 @@ fn main() {
             "src/bridge/wifi_share.rs",
         ]);
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
-        builder = builder.cc_builder(|cc| {
-            cc.flag_if_supported("-fvisibility=hidden")
-                .flag_if_supported("-fvisibility-inlines-hidden")
-                .flag_if_supported("-fno-gnu-unique")
-                .flag_if_supported("-ffunction-sections")
-                .flag_if_supported("-fdata-sections");
-        });
+        // SAFETY: only sets standard GCC/Clang visibility and section flags on our own C++ units.
+        #[allow(unsafe_code)]
+        unsafe {
+            builder = builder.cc_builder(|cc| {
+                cc.flag_if_supported("-fvisibility=hidden")
+                    .flag_if_supported("-fvisibility-inlines-hidden")
+                    .flag_if_supported("-fno-gnu-unique")
+                    .flag_if_supported("-ffunction-sections")
+                    .flag_if_supported("-fdata-sections");
+            });
+        }
     }
     builder.build();
 
