@@ -77,7 +77,8 @@ use windows::Win32::{
         WindowsAndMessaging::{
             CURSOR_SHOWING, CURSORINFO, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
             DispatchMessageW, GA_ROOT, GetAncestor, GetClassNameW, GetClipCursor, GetCursorInfo,
-            GetCursorPos, GetDesktopWindow, GetMessageW, GetShellWindow, GetSystemMetrics, GetWindowRect,
+            GetCursorPos, GetDesktopWindow, GetForegroundWindow, GetMessageW, GetShellWindow,
+            GetSystemMetrics, GetWindowRect,
             HC_ACTION, HHOOK, HWND_TOPMOST, IDC_ARROW, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED,
             LLMHF_INJECTED, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
             PeekMessageW, PostThreadMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
@@ -329,10 +330,37 @@ pub(crate) fn warm_hook_thread() {
     }
 }
 
+/// Whether UIPI is likely blocking `WH_MOUSE_LL` callbacks because this
+/// process is not elevated and either the foreground window or the window
+/// under the cursor belongs to an elevated process.
+fn uipi_blocks_hook(pos: Option<(i32, i32)>) -> bool {
+    if super::elevated::is_elevated() {
+        return false;
+    }
+    // SAFETY: plain window handle query.
+    let fg = unsafe { GetForegroundWindow() };
+    if !fg.is_invalid() && super::stuck_pointer::elevated(fg) == Some(true) {
+        return true;
+    }
+    if let Some((x, y)) = pos {
+        // SAFETY: plain window handle queries.
+        let under = unsafe { WindowFromPoint(POINT { x, y }) };
+        if !under.is_invalid() {
+            // SAFETY: resolves the top-level root window for `under`.
+            let root = unsafe { GetAncestor(under, GA_ROOT) };
+            let target = if root.is_invalid() { under } else { root };
+            if super::stuck_pointer::elevated(target) == Some(true) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Detects when Windows has silently dropped `WH_MOUSE_LL` without notifying
 /// the hook thread: if the cursor moved since the previous check yet zero hook
-/// callbacks arrived across consecutive ticks, reinstall with backoff so
-/// hovering an elevated window while non-elevated does not churn every 4 s.
+/// callbacks arrived across consecutive ticks (and UIPI is not blocking events
+/// over an elevated window), reinstall with backoff.
 struct HookWatchdog {
     last_pos: Option<(i32, i32)>,
     last_events: u32,
@@ -353,7 +381,13 @@ impl HookWatchdog {
         }
     }
 
-    fn check(&mut self, pos: Option<(i32, i32)>, events: u32, on_phone: bool) -> bool {
+    fn check(
+        &mut self,
+        pos: Option<(i32, i32)>,
+        events: u32,
+        on_phone: bool,
+        uipi_blocked: impl FnOnce() -> bool,
+    ) -> bool {
         if on_phone || events != self.last_events {
             self.last_events = events;
             self.last_pos = pos;
@@ -365,6 +399,10 @@ impl HookWatchdog {
         let moved = self.last_pos.is_some_and(|prev| prev != now);
         self.last_pos = Some(now);
         if !moved {
+            return false;
+        }
+        if uipi_blocked() {
+            self.missed_ticks = 0;
             return false;
         }
         self.missed_ticks = self.missed_ticks.saturating_add(1);
@@ -440,7 +478,13 @@ fn hook_thread(ready: mpsc::SyncSender<Option<u32>>) {
         // could stop this thread either: it goes at once.
         while started && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if msg.hwnd.is_invalid() && msg.message == WM_TIMER && watchdog_timer != 0 && msg.wParam.0 == watchdog_timer {
-                if watchdog.check(cursor(), MOUSE_EVENTS.load(Ordering::Relaxed), ON_PHONE.load(Ordering::Relaxed)) {
+                let pos = cursor();
+                if watchdog.check(
+                    pos,
+                    MOUSE_EVENTS.load(Ordering::Relaxed),
+                    ON_PHONE.load(Ordering::Relaxed),
+                    || uipi_blocks_hook(pos),
+                ) {
                     let _ = UnhookWindowsHookEx(mouse);
                     match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0) {
                         Ok(reinstalled) => {
@@ -1400,24 +1444,28 @@ mod tests {
         let mut wd = HookWatchdog::new(Some((100, 100)), 10);
         // Idle cursor never triggers reinstall.
         for _ in 0..5 {
-            assert!(!wd.check(Some((100, 100)), 10, false));
+            assert!(!wd.check(Some((100, 100)), 10, false, || false));
         }
         // Normal movement with matching hook events resets missed ticks.
-        assert!(!wd.check(Some((150, 100)), 11, false));
-        assert!(!wd.check(Some((200, 100)), 12, false));
-        // Cursor moves while hook counter stays frozen: triggers on the 2nd missed tick (4 s).
-        assert!(!wd.check(Some((260, 100)), 12, false));
-        assert!(wd.check(Some((320, 100)), 12, false));
+        assert!(!wd.check(Some((150, 100)), 11, false, || false));
+        assert!(!wd.check(Some((200, 100)), 12, false, || false));
+        // Cursor moving over an elevated window (UIPI-blocked) suppresses reinstall.
+        for i in 1..6 {
+            assert!(!wd.check(Some((200 + i, 100)), 12, false, || true));
+        }
+        // Cursor moves while hook counter stays frozen and not UIPI-blocked: triggers on the 2nd missed tick (4 s).
+        assert!(!wd.check(Some((260, 100)), 12, false, || false));
+        assert!(wd.check(Some((320, 100)), 12, false, || false));
         // Next reinstall backs off to 8 missed ticks (16 s).
         for i in 1..8 {
-            assert!(!wd.check(Some((320 + i, 100)), 12, false));
+            assert!(!wd.check(Some((320 + i, 100)), 12, false, || false));
         }
-        assert!(wd.check(Some((330, 100)), 12, false));
+        assert!(wd.check(Some((330, 100)), 12, false, || false));
         // Receiving a hook event resets backoff back to 2 ticks.
-        assert!(!wd.check(Some((340, 100)), 13, false));
-        assert!(!wd.check(Some((350, 100)), 13, false));
-        assert!(wd.check(Some((360, 100)), 13, false));
+        assert!(!wd.check(Some((340, 100)), 13, false, || false));
+        assert!(!wd.check(Some((350, 100)), 13, false, || false));
+        assert!(wd.check(Some((360, 100)), 13, false, || false));
         // While on phone, watchdog does not trigger.
-        assert!(!wd.check(Some((400, 100)), 13, true));
+        assert!(!wd.check(Some((400, 100)), 13, true, || false));
     }
 }
