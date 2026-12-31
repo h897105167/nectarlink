@@ -116,6 +116,11 @@ static CAME_BACK_AT: AtomicU32 = AtomicU32::new(0);
 static WHEEL_REST: AtomicI32 = AtomicI32::new(0);
 /// The hook thread's ID while it runs, 0 while there's none.
 static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
+/// Counts `WH_MOUSE_LL` callbacks seen by [`mouse_proc`] so the hook thread's
+/// watchdog can detect when Windows silently unhooked it.
+static MOUSE_EVENTS: AtomicU32 = AtomicU32::new(0);
+/// Interval (ms) for checking whether Windows silently dropped `WH_MOUSE_LL`.
+const HOOK_WATCHDOG_MS: u32 = 2_000;
 /// To the hook thread: watch the keyboard too (`wparam` 1) or not any more (0).
 const WM_WATCH_KEYS: u32 = WM_APP + 1;
 /// The window that catches a touchpad's scrolling under the held cursor
@@ -304,6 +309,47 @@ pub(crate) fn start_hooks() -> Option<u32> {
     started.recv_timeout(std::time::Duration::from_secs(5)).ok().flatten()
 }
 
+/// Whether the low-level mouse hook thread is currently running.
+pub(crate) fn is_watching() -> bool {
+    HOOK_THREAD.load(Ordering::Acquire) != 0
+}
+
+/// Detects when Windows has silently dropped `WH_MOUSE_LL` without notifying
+/// the hook thread: if the cursor moved since the previous check yet zero hook
+/// callbacks arrived across two consecutive ticks, the hook is dead.
+struct HookWatchdog {
+    last_pos: Option<(i32, i32)>,
+    last_events: u32,
+    missed_ticks: u8,
+}
+
+impl HookWatchdog {
+    fn new(pos: Option<(i32, i32)>, events: u32) -> Self {
+        Self { last_pos: pos, last_events: events, missed_ticks: 0 }
+    }
+
+    fn check(&mut self, pos: Option<(i32, i32)>, events: u32, on_phone: bool) -> bool {
+        if on_phone || events != self.last_events {
+            self.last_events = events;
+            self.last_pos = pos;
+            self.missed_ticks = 0;
+            return false;
+        }
+        let Some(now) = pos else { return false };
+        let moved = self.last_pos.is_some_and(|prev| prev != now);
+        self.last_pos = Some(now);
+        if !moved {
+            return false;
+        }
+        self.missed_ticks = self.missed_ticks.saturating_add(1);
+        if self.missed_ticks >= 2 {
+            self.missed_ticks = 0;
+            return true;
+        }
+        false
+    }
+}
+
 /// The mouse buttons physically down now, in `HELD_BUTTONS`' bits.
 fn buttons_down() -> u8 {
     // SAFETY: these calls just read the buttons' physical state.
@@ -340,7 +386,7 @@ fn hook_thread(ready: mpsc::SyncSender<Option<u32>>) {
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
     // SAFETY: a low-level hook with a procedure that lives for the whole
     // program; removed before the thread ends.
-    let Ok(mouse) = (unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0) }) else {
+    let Ok(mut mouse) = (unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0) }) else {
         tracing::warn!("can't watch the mouse for a phone beside the PC");
         let _ = ready.send(None);
         return;
@@ -357,12 +403,31 @@ fn hook_thread(ready: mpsc::SyncSender<Option<u32>>) {
     HOOK_THREAD.store(me, Ordering::Release);
     let started = ready.send(Some(me)).is_ok();
     let mut keyboard: Option<HHOOK> = None;
+    let mut watchdog = HookWatchdog::new(cursor(), MOUSE_EVENTS.load(Ordering::Relaxed));
+    // SAFETY: thread timer on this hook thread's own message queue; killed before exit.
+    let watchdog_timer = if started { unsafe { SetTimer(None, 0, HOOK_WATCHDOG_MS, None) } } else { 0 };
     // SAFETY: the message loop low-level hooks and the catcher need on their
     // thread; `msg` came from GetMessageW.
     unsafe {
         // With nobody waiting any more (a PC that was just waking up), nobody
         // could stop this thread either: it goes at once.
         while started && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            if msg.hwnd.is_invalid() && msg.message == WM_TIMER && watchdog_timer != 0 && msg.wParam.0 == watchdog_timer {
+                if watchdog.check(cursor(), MOUSE_EVENTS.load(Ordering::Relaxed), ON_PHONE.load(Ordering::Relaxed)) {
+                    let _ = UnhookWindowsHookEx(mouse);
+                    match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0) {
+                        Ok(reinstalled) => {
+                            mouse = reinstalled;
+                            HELD_BUTTONS.store(buttons_down(), Ordering::Relaxed);
+                            tracing::warn!("mouse hook stopped receiving events; reinstalled");
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "mouse hook stopped receiving events and reinstall failed");
+                        }
+                    }
+                }
+                continue;
+            }
             if msg.hwnd.is_invalid() && msg.message == WM_WATCH_KEYS {
                 let on = msg.wParam.0 != 0;
                 KEYS_WANTED.set(on);
@@ -381,6 +446,10 @@ fn hook_thread(ready: mpsc::SyncSender<Option<u32>>) {
             }
             DispatchMessageW(&msg);
         }
+    }
+    if watchdog_timer != 0 {
+        // SAFETY: timer created on this thread above.
+        let _ = unsafe { KillTimer(None, watchdog_timer) };
     }
     let _ = HOOK_THREAD.compare_exchange(me, 0, Ordering::AcqRel, Ordering::Relaxed);
     ON_PHONE.store(false, Ordering::Release);
@@ -570,6 +639,7 @@ fn wheel(delta: i32) {
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if code == HC_ACTION as i32 {
+            MOUSE_EVENTS.fetch_add(1, Ordering::Relaxed);
             // SAFETY: for HC_ACTION, lparam points at an MSLLHOOKSTRUCT.
             let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
             let msg = wparam.0 as u32;
@@ -1296,5 +1366,22 @@ mod tests {
         let _ = unsafe { PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
         pump.join().expect("the window thread ends");
         crate::pointer_out::listen(None);
+    }
+
+    #[test]
+    fn hook_watchdog_reinstalls_only_when_cursor_moves_without_hook_events() {
+        let mut wd = HookWatchdog::new(Some((100, 100)), 10);
+        // Idle cursor never triggers reinstall.
+        for _ in 0..5 {
+            assert!(!wd.check(Some((100, 100)), 10, false));
+        }
+        // Normal movement with matching hook events resets missed ticks.
+        assert!(!wd.check(Some((150, 100)), 11, false));
+        assert!(!wd.check(Some((200, 100)), 12, false));
+        // Cursor moves while hook counter stays frozen: triggers on the 2nd missed tick.
+        assert!(!wd.check(Some((260, 100)), 12, false));
+        assert!(wd.check(Some((320, 100)), 12, false));
+        // While on phone, watchdog does not trigger.
+        assert!(!wd.check(Some((400, 100)), 12, true));
     }
 }

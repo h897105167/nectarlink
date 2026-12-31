@@ -1492,7 +1492,11 @@ impl qobject::AppController {
         crate::messages::release_idle_resources();
         crate::calls::release_idle_resources();
         crate::messages::prune_files();
-        super::native::ffi::trim_memory_caches();
+        #[cfg(windows)]
+        let flush_working_set = !crate::platform::pointer_hooks::is_watching();
+        #[cfg(not(windows))]
+        let flush_working_set = true;
+        super::native::ffi::trim_memory_caches(flush_working_set);
     }
 
     pub fn still_for_ms(&self) -> i32 {
